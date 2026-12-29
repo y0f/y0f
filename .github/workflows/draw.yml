@@ -1,0 +1,82 @@
+name: draw
+
+on:
+  schedule:
+    - cron: "17 3,9,15,21 * * *"
+  push:
+    branches: [main]
+    paths: ["art/**", ".github/workflows/draw.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: draw
+
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The previous drawing. Missing on the very first run.
+      - uses: actions/checkout@v7
+        continue-on-error: true
+        with:
+          ref: output
+          path: dist
+          persist-credentials: false
+
+      # The banner takes longest and only changes when art/ does.
+      - id: art
+        run: |
+          version=$(git rev-parse HEAD:art)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$(cat dist/art-version 2>/dev/null)" = "$version" ]; then
+            echo "requirements=requirements.txt" >> "$GITHUB_OUTPUT"
+            echo "options=--calendar-only" >> "$GITHUB_OUTPUT"
+          else
+            echo "requirements=requirements-banner.txt" >> "$GITHUB_OUTPUT"
+          fi
+
+      - run: pip install -q -r art/${{ steps.art.outputs.requirements }}
+      - run: |
+          python art/build.py ${{ steps.art.outputs.options }}
+          echo "${{ steps.art.outputs.version }}" > dist/art-version
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LOGIN: ${{ github.repository_owner }}
+
+      # Replaces the output branch with a single new commit, so old drawings never pile up.
+      - working-directory: dist
+        run: |
+          if [ -d .git ] && [ -z "$(git status --porcelain)" ]; then
+            echo "Nothing changed"
+            exit 0
+          fi
+          rm -rf .git
+          git init -q -b output
+          git add .
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Draw"
+          git push -qf "https://x-access-token:$GITHUB_TOKEN@github.com/$GITHUB_REPOSITORY" output
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # GitHub pauses schedules after 60 days without activity. Enabling the workflow again should restart that count.
+      - run: gh workflow enable draw.yml --repo "$GITHUB_REPOSITORY"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # Keeps the last seven runs of this workflow and deletes the rest.
+      - run: |
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow draw.yml --status completed --limit 100 --json databaseId --jq '.[7:][].databaseId' |
+            while read -r id; do gh run delete "$id" --repo "$GITHUB_REPOSITORY"; done
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
